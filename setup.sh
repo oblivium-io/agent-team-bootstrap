@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # setup.sh: a fresh machine to a project's agents running as their own OS user.
 # Generic: nothing in it names a project. The project's own steps live in its repo's
-# team.toml, section [bootstrap] (read from GitHub, no clone needed):
+# team.toml, section [bootstrap] (the agents' run reads it from GitHub, the owner's from its checkout):
 #   owner  = ["<command>", ...]   run as the owner in ~/Dev/<project>-owner (the owner's checkout)
 #   agents = ["<command>", ...]   run as <project>-agents in its home
 #   tools = ["<command>", ...]    must exist on every OS (reported, not installed)
-#   tools_darwin / tools_linux    the same, on that OS only
+#   brew = ["<command>", ...]     macOS: the owner's run installs the missing ones with
+#                                 Homebrew; "<command>:<package>" where the names differ
 #   next = "<text>"               printed at the end of each run (the manual steps that follow)
 # In commands, {project} is the project and {args} the extra arguments given to setup.sh.
 # The owner's commands get the machine's 1Password service-account token on stdin (empty
@@ -14,16 +15,20 @@
 #   curl -fsSL <this file's raw URL> | bash -s <project> [--repo <org/name>] [args...]
 #
 # Run it twice: first as the owner (an admin: installs Homebrew if missing and git, gh,
-# mise and op, signs gh in, clones or updates the owner's checkout, runs owner), then as
-# <project>-agents in its own session (checks the tools, runs agents). The repo defaults
-# to oblivium-io/<project>. Run again any time: every step leaves what exists alone.
+# mise and op, signs gh in, clones or updates the owner's checkout, shows what is new in
+# the project's steps and asks, installs brew's packages, runs owner), then as <project>-agents in its own session (checks the tools,
+# runs agents). The repo defaults to oblivium-io/<project>. Run again any time: every step leaves what exists alone.
+# The question: the owner's run executes what others may push, as an admin. So it lists the
+# commits since its last run (kept in ~/.config/<project>-owner/setup-commit) that touched
+# team.toml or a file the owner's commands name, on a first run every command, and only
+# "yes" goes on. Nothing new: no question.
 # The one secret pasted is the machine's 1Password service-account token (the owner's run
 # asks, hidden; the project's owner commands store it for the agents, at
 # ~/.config/<project>-agents/op-token). With it the agents' run takes their GitHub identity
 # from the vault <project>-agents: item "github" (field credential: the token gh signs in
 # with, kept at ~/.config/<project>-agents/gh-token) and item "ssh-key" (an SSH Key item:
 # ~/.ssh/<project>-agents and .pub), refreshed on every run (a rotation is one rerun).
-# Overrides (tests): SETUP_BREW_URL, SETUP_BREW_DIRS, SETUP_TTY (where the token is read).
+# Overrides (tests): SETUP_BREW_URL, SETUP_BREW_DIRS, SETUP_TTY (where the answer and the token are read).
 set -euo pipefail
 
 say() { echo "setup: $*"; }
@@ -56,6 +61,8 @@ bootstrap_keys() {
     }'
 }
 
+has_bootstrap() { [ -n "$conf" ] || die "$repo's team.toml has no [bootstrap] section"; }
+
 values() { awk -F'\t' -v k="$1" '$1 == k { print substr($0, length(k) + 2) }' <<<"$conf"; }
 
 # the commands' input is the terminal (curl | bash: stdin is this script)
@@ -68,6 +75,16 @@ brew_path() {
   done
 }
 
+# brew_install <package...>: Homebrew first, when it is missing
+brew_install() {
+  if ! command -v brew >/dev/null; then
+    on_tty /bin/bash -c "$(curl -fsSL "${SETUP_BREW_URL:-https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh}")"
+    brew_path
+  fi
+  # never upgrade what else is installed (an upgrade once broke ffmpeg)
+  HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 on_tty brew install "$@"
+}
+
 install_tools() {
   local need=() t
   for t in git gh mise op; do command -v "$t" >/dev/null || need+=("$t"); done
@@ -77,14 +94,9 @@ install_tools() {
   fi
   say "installing ${need[*]}"
   if [ "$os" = Darwin ]; then
-    if ! command -v brew >/dev/null; then
-      on_tty /bin/bash -c "$(curl -fsSL "${SETUP_BREW_URL:-https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh}")"
-      brew_path
-    fi
     local pk=()
     for t in "${need[@]}"; do [ "$t" = op ] && pk+=(1password-cli) || pk+=("$t"); done
-    # never upgrade what else is installed (an upgrade once broke ffmpeg)
-    HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 on_tty brew install "${pk[@]}"
+    brew_install "${pk[@]}"
   elif command -v pacman >/dev/null; then
     local pk=() aur=""
     for t in "${need[@]}"; do
@@ -99,23 +111,74 @@ install_tools() {
   fi
 }
 
+# the project's brew entries, on macOS only
+brew_entries() { [ "$os" != Darwin ] || values brew; }
+
+install_project_tools() {
+  local need=() e
+  for e in $(brew_entries); do command -v "${e%%:*}" >/dev/null || need+=("${e#*:}"); done
+  [ ${#need[@]} -gt 0 ] || return 0
+  say "installing the project's tools: ${need[*]}"
+  brew_install "${need[@]}"
+}
+
 check_tools() {
   local miss=() t
-  for t in git gh mise op $(values tools) $(values "tools_$(tr '[:upper:]' '[:lower:]' <<<"$os")"); do
+  for t in git gh mise op $({ values tools; brew_entries; } | awk -F: '!seen[$1]++ { print $1 }'); do
     command -v "$t" >/dev/null || miss+=("$t")
   done
-  [ ${#miss[@]} -eq 0 ] || say "missing: ${miss[*]} (the owner's run installs git, gh, mise and op; the rest by hand)"
+  [ ${#miss[@]} -eq 0 ] || say "missing: ${miss[*]} (the owner's run installs git, gh, mise, op and team.toml's brew list; the rest by hand)"
   [ ${#miss[@]} -eq 0 ]
+}
+
+# the commands of a list, {project} and {args} filled in
+commands() {
+  local c
+  while IFS= read -r c; do
+    c=${c//\{project\}/$project}
+    printf '%s\n' "${c//\{args\}/$args}"
+  done <<<"$(values "$1")"
+}
+
+# <checkout>: shows what this run would execute that the last one didn't, and goes on only
+# after a "yes" (#1620). $conf is team.toml at the checkout's commit, so what is shown runs
+confirm_steps() {
+  local dir=$1 seen=$HOME/.config/$project-owner/setup-commit head last="" new w answer="" paths=(team.toml)
+  head=$(git -C "$dir" rev-parse HEAD)
+  # the scripts the commands name
+  for w in $(commands owner | tr -d "\"'"); do
+    [ ! -f "$dir/$w" ] || paths+=("$w")
+  done
+  [ ! -s "$seen" ] || last=$(cat "$seen")
+  if [ -n "$last" ] && git -C "$dir" cat-file -e "$last^{commit}" 2>/dev/null; then
+    new=$(git -C "$dir" log --format='%h %an, %as: %s' "$last..$head" -- "${paths[@]}")
+    [ -z "$new" ] || new="new since your last run, in ${paths[*]}:
+$new
+the changes: git -C $dir diff ${last:0:12} ${head:0:12} -- ${paths[*]}"
+  else
+    new="the first run here, at $(git -C "$dir" log -1 --format='%h %an, %as: %s')
+$(commands owner | sed 's/^/owner: /')
+brew: $(brew_entries | tr '\n' ' ')"
+  fi
+  if [ -n "$new" ]; then
+    # a commit's subject can't hide a line with the terminal's own codes
+    say "$(printf '%s' "$new" | LC_ALL=C tr -d '\000-\010\013-\037\177')"
+    [ -n "$has_tty" ] || die "no terminal to ask on: nothing of the project's run"
+    printf 'setup: Run these as %s? (yes, or anything else to stop): ' "$me" >&2
+    IFS= read -r answer <&3 || true
+    [ "$answer" = yes ] || die "stopped: nothing of the project's run"
+  fi
+  mkdir -p "$(dirname "$seen")"
+  echo "$head" >"$seen"
 }
 
 # the machine's 1Password token, hidden, from the terminal; '' (keep the current one) when
 # there is no terminal or Enter alone
 ask_token() {
-  local tty=${SETUP_TTY:-/dev/tty}
   token=""
-  { : <"$tty"; } 2>/dev/null || return 0
+  [ -n "$has_tty" ] || return 0
   printf "setup: the machine's 1Password service-account token (ops_..., hidden; Enter keeps the agents' current one): " >&2
-  IFS= read -rs token <"$tty" || true
+  IFS= read -rs token <&3 || true
   echo >&2
   case $token in '' | ops_*) ;; *) die "that is not a service-account token (ops_...): nothing done" ;; esac
 }
@@ -161,8 +224,6 @@ run_list() {
   local key=$1 dir=$2 c n=0
   while IFS= read -r c; do
     [ -n "$c" ] || continue
-    c=${c//\{project\}/$project}
-    c=${c//\{args\}/$args}
     say "$key: $c"
     if [ "$key" = owner ]; then
       (cd "$dir" && if [ -n "$token" ]; then printf '%s\n' "$token"; fi | bash -c "$c") || die "$key step failed: $c"
@@ -170,7 +231,7 @@ run_list() {
       (cd "$dir" && on_tty bash -c "$c") || die "$key step failed: $c"
     fi
     n=$((n + 1))
-  done <<<"$(values "$key")"
+  done <<<"$(commands "$key")"
   [ "$n" -gt 0 ] || die "team.toml's [bootstrap] has no $key commands"
 }
 
@@ -204,11 +265,10 @@ main() {
     gh auth status >/dev/null 2>&1 || on_tty gh auth login --git-protocol https --web
   fi
 
-  conf=$(gh api -H "Accept: application/vnd.github.raw" "repos/$repo/contents/team.toml" | bootstrap_keys) ||
-    die "can't read team.toml from $repo"
-  [ -n "$conf" ] || die "$repo's team.toml has no [bootstrap] section"
-
   if [ "$me" = "$agents" ]; then
+    conf=$(gh api -H "Accept: application/vnd.github.raw" "repos/$repo/contents/team.toml" | bootstrap_keys) ||
+      die "can't read team.toml from $repo"
+    has_bootstrap
     check_tools || die "tools missing (above)"
     run_list agents "$HOME"
   else
@@ -221,8 +281,16 @@ main() {
       on_tty gh repo clone "$repo" "$dir" -- -q || die "can't clone $repo into $dir"
       say "cloned $dir"
     fi
+    conf=$(git -C "$dir" show HEAD:team.toml | bootstrap_keys) || die "can't read team.toml in $dir"
+    has_bootstrap
+    # one open terminal for both questions
+    has_tty=""
+    if { exec 3<"${SETUP_TTY:-/dev/tty}"; } 2>/dev/null; then has_tty=1; fi
+    confirm_steps "$dir"
+    install_project_tools
     check_tools || say "carrying on: the agents' run needs those"
     ask_token
+    [ -z "$has_tty" ] || exec 3<&-
     run_list owner "$dir"
     token=""
   fi
